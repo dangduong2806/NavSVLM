@@ -9,9 +9,20 @@ checkpoint/
 checkpoints/
 checkpoint-*/
 /intern-qformer-concat-1807-epoch3/
+*.safetensors
+*.pt
+*.pth
 
 # Local data
 data/
 dataset/
 datasets/
 /wad_sample/
+/proactive_reminder_OA_AA.json
+
+# Local video clips
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.webm
