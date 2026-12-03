@@ -11,9 +11,14 @@ import numpy as np
 
 from Object_Tracker.Detect_danger_v1 import (
     DangerConfig, DangerPipeline, Detection, HazardAssessor, RiskDecision,
-    corridor_polygon, foot_overlap, run_video,
+    corridor_polygon, foot_overlap, run_video, semantic_panel,
 )
 from Object_Tracker.kf_tracking import CameraMotionEstimator
+from Object_Tracker.satsc import fit_corridor
+
+
+def sidewalk(frame):
+    return np.ones(frame.shape[:2], dtype=np.uint8)
 
 
 class HazardTests(unittest.TestCase):
@@ -110,7 +115,7 @@ class PipelineTests(unittest.TestCase):
         self.frame = np.zeros((100, 200, 3), np.uint8)
 
     def test_new_emergency_detection_does_not_wait_for_confirmation(self):
-        pipeline = DangerPipeline(DangerConfig(camera_compensation=False))
+        pipeline = DangerPipeline(DangerConfig(camera_compensation=False), segmenter=sidewalk)
         det = Detection((80, 50, 120, 99), "person", .95)
         first = pipeline.process_frame(self.frame, 0, [det])
         second = pipeline.process_frame(self.frame, .1, [det])
@@ -124,7 +129,7 @@ class PipelineTests(unittest.TestCase):
         json.dumps(third, allow_nan=False)
 
     def test_camera_pan_keeps_raw_velocity_but_removes_motion_score(self):
-        pipeline = DangerPipeline()
+        pipeline = DangerPipeline(segmenter=sidewalk)
         pipeline.process_frame(self.frame, 0, [Detection((60, 40, 100, 80), "person", .9)])
         camera = np.eye(3)
         camera[0, 2] = 10
@@ -139,7 +144,7 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(hazard["camera_compensation_valid"])
 
     def test_ttc_uses_elapsed_video_time_including_missing_observations(self):
-        pipeline = DangerPipeline(DangerConfig(camera_compensation=False))
+        pipeline = DangerPipeline(DangerConfig(camera_compensation=False), segmenter=sidewalk)
         pipeline.process_frame(self.frame, 0, [Detection((80, 50, 120, 80), "person", .9)])
         empty = pipeline.process_frame(self.frame, .5, [])
         self.assertEqual(empty["H_t"], [])
@@ -150,7 +155,7 @@ class PipelineTests(unittest.TestCase):
         self.assertAlmostEqual(hazard["height_rate"], .1)
 
     def test_tracking_expiry_and_class_gating(self):
-        pipeline = DangerPipeline(DangerConfig(max_age=0, camera_compensation=False))
+        pipeline = DangerPipeline(DangerConfig(max_age=0, camera_compensation=False), segmenter=sidewalk)
         box = (80, 40, 120, 80)
         pipeline.process_frame(self.frame, 0, [Detection(box, "person", .9)])
         result = pipeline.process_frame(self.frame, .1, [Detection(box, "car", .9)])
@@ -161,7 +166,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result["H_t"][0]["track_id"], 3)
 
     def test_input_validation_and_reset(self):
-        pipeline = DangerPipeline()
+        pipeline = DangerPipeline(segmenter=sidewalk)
         result = pipeline.process_frame(self.frame, 0, [Detection((-10, 0, -1, 10), "person", .9)])
         self.assertEqual(result["H_t"], [])
         for timestamp in (0, -1, float("nan")):
@@ -193,7 +198,7 @@ class PipelineTests(unittest.TestCase):
                 [Detection((80, 50, 120, 99), "person", .95)], [],
                 [Detection((80, 50, 120, 99), "person", .95)],
             ])
-            pipeline = DangerPipeline(detector=lambda frame: next(sequence))
+            pipeline = DangerPipeline(detector=lambda frame: next(sequence), segmenter=sidewalk)
             summary = run_video(video, root / "results", pipeline, save_video=True, fps=10)
             frames = [json.loads(line) for line in (root / "results/frames.jsonl").read_text().splitlines()]
             events = [json.loads(line) for line in (root / "results/events.jsonl").read_text().splitlines()]
@@ -205,7 +210,78 @@ class PipelineTests(unittest.TestCase):
             capture = cv2.VideoCapture(str(root / "results/annotated.mp4"))
             self.assertTrue(capture.isOpened())
             self.assertEqual(int(capture.get(cv2.CAP_PROP_FRAME_COUNT)), 4)
+            ok, rendered = capture.read()
+            self.assertTrue(ok)
+            self.assertEqual(rendered.shape[:2], (100, 400))
+            # The injected sidewalk mask fills the right half, even on empty frames.
+            np.testing.assert_allclose(rendered[75, 300], [232, 35, 244], atol=9)
             capture.release()
+
+
+class SatscTests(unittest.TestCase):
+    def test_segmentation_panel_distinguishes_road_sidewalk_and_ignore(self):
+        labels = np.full((80, 180), 255, dtype=np.uint8)
+        labels[:, :60] = 0
+        labels[:, 60:120] = 1
+        panel = semantic_panel(labels)
+        np.testing.assert_array_equal(panel[-1, [30, 90, 150]],
+                                      [[128, 64, 128], [232, 35, 244], [0, 0, 0]])
+
+    def setUp(self):
+        self.config = DangerConfig(v_h=.5)
+        self.labels = np.zeros((100, 100), np.uint8)
+        self.labels[50:, 40:71] = 1
+        self.labels[50:, :30] = 1  # larger than the seed, disconnected
+
+    def test_nearest_ties_touch_and_exact_mask(self):
+        boxes = {1: [.2, .5, .4, .8], 2: [.6, .4, .8, .8], 3: [.8, .7, .9, .99]}
+        corridor = fit_corridor(self.labels, boxes, self.config)
+        self.assertTrue(corridor.valid)
+        self.assertEqual(corridor.limiting_ids, (1, 2))
+        self.assertTrue(corridor.contact(boxes[1])[0])  # zero-length contact
+        record = corridor.record()
+        np.testing.assert_allclose(record["vertices"], [[.4, 1], [.7, 1], [.7, .8], [.4, .8]])
+        self.assertEqual(record["mask"]["first_row"], 80)
+        self.assertEqual(record["mask"]["x_spans"], [[40, 71]] * 20)
+        h = HazardAssessor(self.config).assess(boxes[2], corridor=corridor)
+        self.assertEqual(h["S_corridor"], 0)
+        self.assertAlmostEqual(h["S_foot"], .5)
+        future = HazardAssessor(self.config).assess(boxes[3], (-.3, 0), corridor=corridor)
+        self.assertFalse(future["in_front"])
+        self.assertGreater(future["C_future"], .9)
+
+    def test_sloped_boundaries_and_no_front_object(self):
+        labels = np.zeros((100, 200), np.uint8)
+        for y in range(50, 100):
+            labels[y, 100-y:101+y] = 1
+        corridor = fit_corridor(labels, {7: [.4, .2, .6, .45]}, self.config)
+        self.assertEqual(corridor.far, .5)
+        self.assertIsNone(corridor.record()["limiting_track_id"])
+        np.testing.assert_allclose(corridor.polygon(.5), [[0, 1], [1, 1], [.75, .5], [.25, .5]], atol=1e-7)
+        # Regressing beyond the image at the near edge must invalidate the fit.
+        labels[80:, :] = 1
+        self.assertEqual(fit_corridor(labels, {}, self.config).reason, "invalid_fitted_boundaries")
+
+    def test_invalid_and_degenerate_frames_in_live_pipeline(self):
+        frame = np.zeros((100, 100, 3), np.uint8)
+        det = Detection((45, 50, 60, 100), "person", .99)
+        pipeline = DangerPipeline(self.config)
+        def step(t, labels):
+            return pipeline.process_frame(frame, t, [det], semantic_labels=labels)
+        result = step(0, self.labels)
+        self.assertEqual(result["corridor"]["y_far"], 1)
+        self.assertEqual(result["corridor"]["limiting_track_id"], 1)
+        self.assertEqual(result["H_t"][0]["S_corridor"], 0)
+        self.assertEqual(result["E_t"][0]["new_high_event"], 1)
+        road = np.zeros_like(self.labels)
+        result = step(.1, road)
+        self.assertEqual(result["corridor"]["reason"], "no_seed_component")
+        self.assertIsNone(result["H_t"][0]["danger_score"])
+        self.assertEqual(result["global_risk"]["risk_label"], "Unknown")
+        self.assertEqual(step(.2, self.labels)["E_t"][0]["new_high_event"], 0)
+        self.assertTrue(fit_corridor(road, {}, DangerConfig(walkable_classes=[0])).valid)
+        road[-1, 40:60] = 1
+        self.assertEqual(fit_corridor(road, {}, self.config).reason, "insufficient_boundary_rows")
 
 
 if __name__ == "__main__":
